@@ -1,0 +1,10 @@
+title       = "txv"
+baseURL     = "https://tencentvideo-cli.tamnd.com/"
+description = "Read public Tencent Video (腾讯视频) data"
+contentDir  = "content"
+outputDir   = "public"
+theme       = "tago-doks"
+syntaxHighlight = "true"
+
+[params]
+github = "https://github.com/tamnd/tencentvideo-cli"
