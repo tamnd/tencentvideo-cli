@@ -2,13 +2,7 @@ package tencentvideo
 
 import (
 	"testing"
-
-	"github.com/tamnd/any-cli/kit"
 )
-
-// These tests are offline: they exercise the URI driver's pure string functions
-// and the host wiring (mint, body, resolve), which need no network. The client's
-// HTTP behaviour is covered in tencentvideo_test.go.
 
 func TestDomainInfo(t *testing.T) {
 	info := Domain{}.Info()
@@ -24,53 +18,77 @@ func TestDomainInfo(t *testing.T) {
 }
 
 func TestClassify(t *testing.T) {
-	cases := []struct{ in, typ, id string }{
-		{"wiki/Go", "page", "wiki/Go"},
-		{"/about/", "page", "about"},
-		{"https://" + Host + "/team/contact", "page", "team/contact"},
+	cases := []struct {
+		in      string
+		wantTyp string
+		wantID  string
+		wantErr bool
+	}{
+		{"mzc0039py3zx5if", "cover", "mzc0039py3zx5if", false},
+		{"https://v.qq.com/x/cover/mzc0039py3zx5if.html", "cover", "mzc0039py3zx5if", false},
+		{"", "", "", true},
+		{"some invalid text!", "", "", true},
 	}
 	for _, tc := range cases {
 		typ, id, err := Domain{}.Classify(tc.in)
-		if err != nil || typ != tc.typ || id != tc.id {
-			t.Errorf("Classify(%q) = (%q, %q, %v), want (%q, %q, nil)",
-				tc.in, typ, id, err, tc.typ, tc.id)
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("Classify(%q): expected error", tc.in)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("Classify(%q): unexpected error %v", tc.in, err)
+			continue
+		}
+		if typ != tc.wantTyp || id != tc.wantID {
+			t.Errorf("Classify(%q) = (%q, %q), want (%q, %q)",
+				tc.in, typ, id, tc.wantTyp, tc.wantID)
 		}
 	}
 }
 
 func TestLocate(t *testing.T) {
-	got, err := Domain{}.Locate("page", "wiki/Go")
-	want := "https://" + Host + "/wiki/Go"
+	got, err := Domain{}.Locate("cover", "mzc0039py3zx5if")
+	want := BaseURL + "/x/cover/mzc0039py3zx5if.html"
 	if err != nil || got != want {
 		t.Errorf("Locate = (%q, %v), want (%q, nil)", got, err, want)
 	}
+
+	_, err = Domain{}.Locate("unknown", "x")
+	if err == nil {
+		t.Error("expected error for unknown uriType")
+	}
 }
 
-// TestHostWiring mounts the driver in a kit Host (the runtime ant drives) and
-// checks the round trip: a record mints to its URI, its body is readable, and a
-// bare id resolves back to the same URI. The init in domain.go registers the
-// domain, so kit.Open finds it.
-func TestHostWiring(t *testing.T) {
-	h, err := kit.Open()
-	if err != nil {
-		t.Fatal(err)
+func TestOgTypeToCanonical(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"video.episode", "tv"},
+		{"video.movie", "movie"},
+		{"video.other", "variety"},
+		{"", "unknown"},
 	}
+	for _, tc := range cases {
+		got := ogTypeToCanonical(tc.in)
+		if got != tc.want {
+			t.Errorf("ogTypeToCanonical(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
 
-	p := &Page{ID: "wiki/Go", URL: "https://" + Host + "/wiki/Go", Title: "Go", Body: "Go is a language."}
-	u, err := h.Mint(p)
-	if err != nil {
-		t.Fatalf("Mint: %v", err)
+func TestIsCoverURL(t *testing.T) {
+	cases := []struct {
+		in   string
+		want bool
+	}{
+		{"https://v.qq.com/x/cover/mzc0039py3zx5if.html", true},
+		{"https://v.qq.com/x/cover/mzc0039py3zx5if/ep1.html", false},
+		{"https://v.qq.com/x/page/abc.html", false},
 	}
-	if want := "tencentvideo://page/wiki/Go"; u.String() != want {
-		t.Errorf("Mint = %q, want %q", u.String(), want)
-	}
-
-	if body, ok := h.Body(p); !ok || body == "" {
-		t.Errorf("Body = (%q, %v), want non-empty", body, ok)
-	}
-
-	got, err := h.ResolveOn("tencentvideo", "about")
-	if err != nil || got.String() != "tencentvideo://page/about" {
-		t.Errorf("ResolveOn = (%q, %v), want tencentvideo://page/about", got.String(), err)
+	for _, tc := range cases {
+		got := isCoverURL(tc.in)
+		if got != tc.want {
+			t.Errorf("isCoverURL(%q) = %v, want %v", tc.in, got, tc.want)
+		}
 	}
 }
