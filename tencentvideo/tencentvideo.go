@@ -1,62 +1,106 @@
 // Package tencentvideo is the library behind the txv command line:
-// the HTTP client, request shaping, and the typed data models for tencentvideo.
+// the HTTP client, request shaping, and the typed data models for Tencent
+// Video (腾讯视频, v.qq.com).
 //
-// The Client here is the spine every command shares. It sets a real
-// User-Agent, paces requests so a busy session stays polite, and retries the
-// transient failures (429 and 5xx) that any public site throws under load.
-// Build your endpoint calls and JSON decoding on top of it.
+// Tencent Video does not expose a public REST API. This package reads data
+// through two open mechanisms:
+//
+//  1. XML sitemaps at https://v.qq.com/sitemap*.xml listing cover and episode
+//     URLs for hot, TV, movie, variety, and other content types.
+//
+//  2. OGP/SSR HTML on individual cover pages
+//     (https://v.qq.com/x/cover/<cid>.html) which contain standard
+//     og:title, og:description, og:image, and og:type meta tags.
+//
+// The Googlebot user-agent is used by default; it improves SSR completeness
+// and avoids JS-rendered pages.
 package tencentvideo
 
 import (
 	"context"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"net/http"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
 
-// DefaultUserAgent identifies the client to tencentvideo. A real, honest
-// User-Agent is both polite and the thing most likely to keep you unblocked.
-const DefaultUserAgent = "txv/dev (+https://github.com/tamnd/tencentvideo-cli)"
+const (
+	// DefaultUserAgent mimics Googlebot to get full SSR HTML from v.qq.com.
+	DefaultUserAgent = "Googlebot/2.1 (+http://www.google.com/bot.html)"
 
-// Host is the site this client talks to, and the host the URI driver in
-// domain.go claims. The scaffold points it at tencentvideo.com; change it once you
-// know the real endpoints you want to read.
-const Host = "tencentvideo.com"
+	// Host is the primary site hostname.
+	Host = "v.qq.com"
 
-// BaseURL is the root every request is built from.
-const BaseURL = "https://" + Host
+	// BaseURL is the root of the site.
+	BaseURL = "https://v.qq.com"
 
-// Client talks to tencentvideo over HTTP.
-type Client struct {
-	HTTP      *http.Client
-	UserAgent string
-	// Rate is the minimum gap between requests. Zero means no pacing.
-	Rate    time.Duration
-	Retries int
+	// SitemapURL is the main sitemap index.
+	SitemapURL = "https://v.qq.com/sitemap.xml"
+)
 
-	last time.Time
+// ErrNotFound signals that the requested cover does not exist.
+var ErrNotFound = fmt.Errorf("tencentvideo: not found")
+
+// ErrBlocked signals that the server is blocking the client (HTTP 403 or CAPTCHA).
+var ErrBlocked = fmt.Errorf("tencentvideo: access blocked")
+
+// Config holds constructor parameters for Client.
+type Config struct {
+	BaseURL    string
+	SitemapURL string
+	UserAgent  string
+	Rate       time.Duration
+	Retries    int
+	Timeout    time.Duration
 }
 
-// NewClient returns a Client with sensible defaults: a 30s timeout, a 200ms
-// minimum gap between requests, and five retries on transient errors.
-func NewClient() *Client {
-	return &Client{
-		HTTP:      &http.Client{Timeout: 30 * time.Second},
-		UserAgent: DefaultUserAgent,
-		Rate:      200 * time.Millisecond,
-		Retries:   5,
+// DefaultConfig returns sensible defaults.
+func DefaultConfig() Config {
+	return Config{
+		BaseURL:    BaseURL,
+		SitemapURL: SitemapURL,
+		UserAgent:  DefaultUserAgent,
+		Rate:       500 * time.Millisecond,
+		Retries:    3,
+		Timeout:    30 * time.Second,
 	}
 }
 
-// Get fetches url and returns the response body. It paces and retries according
-// to the client's settings. The caller owns nothing extra; the body is read
-// fully and closed here.
-func (c *Client) Get(ctx context.Context, url string) ([]byte, error) {
+// Client is a rate-limited HTTP client for Tencent Video.
+type Client struct {
+	cfg  Config
+	http *http.Client
+	mu   sync.Mutex
+	last time.Time
+}
+
+// NewClient returns a Client configured with cfg.
+func NewClient(cfg Config) *Client {
+	return &Client{
+		cfg:  cfg,
+		http: &http.Client{Timeout: cfg.Timeout},
+	}
+}
+
+// pace enforces the minimum gap between requests.
+func (c *Client) pace() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	elapsed := time.Since(c.last)
+	if elapsed < c.cfg.Rate {
+		time.Sleep(c.cfg.Rate - elapsed)
+	}
+	c.last = time.Now()
+}
+
+// get fetches a URL and returns the body bytes.
+func (c *Client) get(ctx context.Context, url string) ([]byte, error) {
 	var lastErr error
-	for attempt := 0; attempt <= c.Retries; attempt++ {
+	for attempt := 0; attempt <= c.cfg.Retries; attempt++ {
 		if attempt > 0 {
 			select {
 			case <-ctx.Done():
@@ -64,7 +108,7 @@ func (c *Client) Get(ctx context.Context, url string) ([]byte, error) {
 			case <-time.After(backoff(attempt)):
 			}
 		}
-		body, retry, err := c.do(ctx, url)
+		body, retry, err := c.doGet(ctx, url)
 		if err == nil {
 			return body, nil
 		}
@@ -73,46 +117,48 @@ func (c *Client) Get(ctx context.Context, url string) ([]byte, error) {
 			return nil, err
 		}
 	}
-	return nil, fmt.Errorf("get %s: %w", url, lastErr)
+	return nil, lastErr
 }
 
-func (c *Client) do(ctx context.Context, url string) (body []byte, retry bool, err error) {
+func (c *Client) doGet(ctx context.Context, url string) ([]byte, bool, error) {
 	c.pace()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, false, err
 	}
-	req.Header.Set("User-Agent", c.UserAgent)
+	req.Header.Set("User-Agent", c.cfg.UserAgent)
+	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
 
-	resp, err := c.HTTP.Do(req)
+	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, true, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	if resp.StatusCode == http.StatusForbidden {
+		return nil, false, ErrBlocked
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, false, ErrNotFound
+	}
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
-		return nil, true, fmt.Errorf("http %d", resp.StatusCode)
+		return nil, true, fmt.Errorf("tencentvideo: http %d", resp.StatusCode)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, false, fmt.Errorf("http %d", resp.StatusCode)
+		return nil, false, fmt.Errorf("tencentvideo: http %d", resp.StatusCode)
 	}
 
-	b, err := io.ReadAll(resp.Body)
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
 		return nil, true, err
 	}
-	return b, false, nil
-}
 
-// pace blocks until at least Rate has passed since the previous request.
-func (c *Client) pace() {
-	if c.Rate <= 0 {
-		return
+	// CAPTCHA detection
+	if isCaptchaPage(b) {
+		return nil, false, ErrBlocked
 	}
-	if wait := c.Rate - time.Since(c.last); wait > 0 {
-		time.Sleep(wait)
-	}
-	c.last = time.Now()
+	return b, false, nil
 }
 
 func backoff(attempt int) time.Duration {
@@ -123,78 +169,128 @@ func backoff(attempt int) time.Duration {
 	return d
 }
 
-// Page is the scaffold's one example record: a single page, addressed by the
-// path that names it on tencentvideo.com. It is a stand-in for the typed records you
-// will model from the real tencentvideo endpoints. The kit struct tags make it
-// addressable as a resource URI (see domain.go): ID is the URI id, and Body is
-// the long text `txv cat` and the Markdown export print.
-type Page struct {
-	ID    string `json:"id" kit:"id"`
-	URL   string `json:"url"`
-	Title string `json:"title,omitempty"`
-	Body  string `json:"body,omitempty" kit:"body"`
+func isCaptchaPage(body []byte) bool {
+	preview := strings.ToLower(string(body[:minInt(len(body), 2000)]))
+	hasOG := strings.Contains(preview, "og:")
+	hasCaptcha := strings.Contains(preview, "captcha") || strings.Contains(preview, "verify")
+	return hasCaptcha && !hasOG
 }
 
-// GetPage fetches one page by its path (for example "wiki/Go") and returns it as
-// a record. The scaffold keeps a plain-text preview of the response as the body;
-// replace the parsing with the real fields once you know the endpoint's shape.
-func (c *Client) GetPage(ctx context.Context, path string) (*Page, error) {
-	path = strings.Trim(path, "/")
-	url := BaseURL + "/" + path
-	body, err := c.Get(ctx, url)
-	if err != nil {
-		return nil, err
+func minInt(a, b int) int {
+	if a < b {
+		return a
 	}
-	return &Page{ID: path, URL: url, Title: path, Body: pageText(body)}, nil
+	return b
 }
 
-// PageLinks fetches a page and returns the same-host pages it links to, as page
-// stubs. It shows the member-listing pattern the URI driver relies on: every
-// stub carries enough (an id and a URL) to be addressed and followed on its own.
-func (c *Client) PageLinks(ctx context.Context, path string, limit int) ([]*Page, error) {
-	path = strings.Trim(path, "/")
-	body, err := c.Get(ctx, BaseURL+"/"+path)
-	if err != nil {
-		return nil, err
-	}
-	var out []*Page
-	seen := map[string]bool{}
-	for _, p := range linkPaths(body) {
-		if seen[p] {
-			continue
-		}
-		seen[p] = true
-		out = append(out, &Page{ID: p, URL: BaseURL + "/" + p})
-		if limit > 0 && len(out) >= limit {
-			break
-		}
-	}
-	return out, nil
+// --- Sitemap types ---
+
+// SitemapIndex is the root sitemap index.
+type SitemapIndex struct {
+	XMLName  xml.Name       `xml:"sitemapindex"`
+	Sitemaps []SitemapEntry `xml:"sitemap"`
 }
 
-var (
-	hrefRE = regexp.MustCompile(`href="(/[^":#?]+)"`)
-	tagRE  = regexp.MustCompile(`<[^>]+>`)
-)
+// SitemapEntry is one sub-sitemap in the index.
+type SitemapEntry struct {
+	Loc     string `xml:"loc"`
+	LastMod string `xml:"lastmod"`
+}
 
-// linkPaths pulls the relative link targets out of an HTML response, so a list
-// op can turn each into an addressable page stub.
-func linkPaths(body []byte) []string {
-	var out []string
-	for _, m := range hrefRE.FindAllSubmatch(body, -1) {
-		if p := strings.Trim(string(m[1]), "/"); p != "" {
-			out = append(out, p)
+// URLSet is a sitemap URL list.
+type URLSet struct {
+	XMLName xml.Name        `xml:"urlset"`
+	URLs    []SitemapURLEntry `xml:"url"`
+}
+
+// SitemapURLEntry is one entry in a URLSet.
+type SitemapURLEntry struct {
+	Loc      string `xml:"loc"`
+	Priority string `xml:"priority"`
+}
+
+// parseSitemap parses a URLSet XML body.
+func parseSitemap(body []byte) ([]SitemapURLEntry, error) {
+	var us URLSet
+	if err := xml.Unmarshal(body, &us); err != nil {
+		return nil, fmt.Errorf("tencentvideo: parse sitemap: %w", err)
+	}
+	return us.URLs, nil
+}
+
+// parseSitemapIndex parses a sitemap index XML body.
+func parseSitemapIndex(body []byte) ([]SitemapEntry, error) {
+	var si SitemapIndex
+	if err := xml.Unmarshal(body, &si); err != nil {
+		return nil, fmt.Errorf("tencentvideo: parse sitemap index: %w", err)
+	}
+	return si.Sitemaps, nil
+}
+
+var coverURLRE = regexp.MustCompile(`/x/cover/([a-z0-9]+)`)
+
+// extractCoverID extracts the cover ID from a v.qq.com cover URL.
+func extractCoverID(loc string) string {
+	m := coverURLRE.FindStringSubmatch(loc)
+	if len(m) < 2 {
+		return ""
+	}
+	return m[1]
+}
+
+// isCoverURL returns true for cover-level URLs (not episode-specific).
+func isCoverURL(loc string) bool {
+	re := regexp.MustCompile(`/x/cover/[a-z0-9]+\.html$`)
+	return re.MatchString(loc)
+}
+
+var metaRE = regexp.MustCompile(
+	`(?i)<meta[^>]+(?:property|name|itemprop)=["']([^"']+)["'][^>]+content=["']([^"']*)["'][^>]*>|` +
+		`<meta[^>]+content=["']([^"']*)["'][^>]+(?:property|name|itemprop)=["']([^"']+)["'][^>]*>`)
+
+// parseOGP extracts Open Graph Protocol meta tag values from HTML.
+func parseOGP(htmlBody string) map[string]string {
+	out := map[string]string{}
+	for _, m := range metaRE.FindAllStringSubmatch(htmlBody, -1) {
+		if m[1] != "" && m[2] != "" {
+			out[m[1]] = m[2]
+		} else if m[4] != "" && m[3] != "" {
+			out[m[4]] = m[3]
 		}
 	}
 	return out
 }
 
-// pageText reduces an HTML response to a short plain-text preview, a stand-in
-// for the typed extract a real endpoint would hand you.
-func pageText(body []byte) string {
-	s := strings.Join(strings.Fields(tagRE.ReplaceAllString(string(body), " ")), " ")
-	if len(s) > 500 {
-		s = s[:500]
+// cleanTitle strips common Tencent Video title suffixes.
+func cleanTitle(s string) string {
+	suffixes := []string{
+		"_高清1080P在线观看平台_腾讯视频",
+		"_在线观看_腾讯视频",
+		"_腾讯视频",
+		" - 腾讯视频",
+		"_高清在线观看_腾讯视频",
+	}
+	for _, suf := range suffixes {
+		if strings.HasSuffix(s, suf) {
+			return strings.TrimSuffix(s, suf)
+		}
 	}
 	return s
+}
+
+// ogTypeToCanonical converts an OGP video type to a canonical string.
+func ogTypeToCanonical(ogType string) string {
+	switch strings.ToLower(ogType) {
+	case "video.episode", "video.tv_show":
+		return "tv"
+	case "video.movie":
+		return "movie"
+	case "video.other":
+		return "variety"
+	default:
+		if ogType != "" {
+			return ogType
+		}
+		return "unknown"
+	}
 }
